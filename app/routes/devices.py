@@ -1,7 +1,8 @@
 from typing import List
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, status
+import structlog
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, status
 
 from app.db.dependencies import get_device_service
 from app.models import (
@@ -17,6 +18,7 @@ from app.services.device_service import DeviceService
 from app.services.probe import simulate_device_probe
 
 router = APIRouter()
+logger = structlog.get_logger("netpulse.devices")
 
 
 @router.post(
@@ -28,10 +30,20 @@ router = APIRouter()
 )
 def create_device(
     device: DeviceCreate,
+    background_tasks: BackgroundTasks,
+    request: Request,
     device_service: DeviceService = Depends(get_device_service),
 ) -> DeviceResponse:
     registered_device = DeviceResponse(device_id=str(uuid4()), **device.dict())
-    return device_service.register(registered_device)
+    request.state.device_id = registered_device.device_id
+    logger.info("device_registration_requested", device_id=registered_device.device_id)
+    registered_device = device_service.register(registered_device)
+    background_tasks.add_task(
+        logger.info,
+        "device_registered",
+        device_id=registered_device.device_id,
+    )
+    return registered_device
 
 
 @router.get("/devices", response_model=List[DeviceResponse], tags=["devices"])
@@ -89,9 +101,16 @@ def get_device(
 def update_device(
     device_id: str,
     changes: StatusUpdate,
+    background_tasks: BackgroundTasks,
     device_service: DeviceService = Depends(get_device_service),
 ) -> DeviceResponse:
-    return device_service.update_status(device_id, changes.status)
+    previous = device_service.get_device(device_id)
+    updated = device_service.update_status(device_id, changes.status)
+    if previous.status != updated.status:
+        background_tasks.add_task(logger.info, "device_status_changed", device_id=device_id)
+        if previous.status == "online" and updated.status == "offline":
+            background_tasks.add_task(logger.info, "offline_alert_created", device_id=device_id)
+    return updated
 
 
 @router.get("/alerts", response_model=List[AlertResponse], tags=["alerts"])

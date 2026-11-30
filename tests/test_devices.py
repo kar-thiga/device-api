@@ -81,6 +81,11 @@ def test_offline_transition_persists_one_alert_across_requests():
     assert len(alerts.json()) == 1
     assert alerts.json()[0]["device_id"] == device_id
     assert client.get("/devices/" + device_id).json()["status"] == "offline"
+    with database.SessionLocal() as session:
+        persisted_alerts = session.scalars(select(AlertRow)).all()
+        assert len(persisted_alerts) == 1
+        assert persisted_alerts[0].device_id == device_id
+        assert session.get(DeviceRow, device_id).status == "offline"
 
 
 def test_device_request_uses_one_session(monkeypatch):
