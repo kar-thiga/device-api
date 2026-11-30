@@ -4,7 +4,7 @@ from enum import Enum
 from typing import Callable, List
 
 from app.models import AlertResponse
-from app.repositories.device_repository import DeviceRepository
+from app.repositories.contracts import DeviceRepository
 
 
 class DeviceEventType(str, Enum):

@@ -1,6 +1,6 @@
 import pytest
 
-from app.models import DeviceResponse, DeviceStatus
+from app.models import DeviceResponse, DeviceStatus, DeviceType
 from app.repositories.device_repository import InMemoryDeviceRepository
 from app.services.device_service import (
     DeviceAlreadyExistsError,
@@ -18,11 +18,12 @@ def service_and_repository():
 def make_device(
     device_id: str = "device-1",
     status: DeviceStatus = "online",
+    device_type: DeviceType = "router",
 ) -> DeviceResponse:
     return DeviceResponse(
         device_id=device_id,
         name="Core Router",
-        device_type="router",
+        device_type=device_type,
         ip_address="192.168.1.1",
         status=status,
     )
@@ -56,6 +57,38 @@ def test_get_and_update_raise_for_missing_device(service_and_repository):
         service.get("missing-device")
     with pytest.raises(DeviceNotFoundError):
         service.update_status("missing-device", "offline")
+
+
+def test_empty_device_summary(service_and_repository):
+    service, _ = service_and_repository
+
+    summary = service.get_device_summary()
+
+    assert summary.dict() == {
+        "total_devices": 0,
+        "online_count": 0,
+        "offline_count": 0,
+        "device_types": [],
+    }
+
+
+def test_populated_summary_counts_devices_and_sorts_unique_types(
+    service_and_repository,
+):
+    service, _ = service_and_repository
+    service.register(make_device("router-online", "online", "router"))
+    service.register(make_device("router-offline", "offline", "router"))
+    service.register(make_device("server-online", "online", "server"))
+    service.register(make_device("switch-offline", "offline", "switch"))
+
+    summary = service.get_device_summary()
+
+    assert summary.dict() == {
+        "total_devices": 4,
+        "online_count": 2,
+        "offline_count": 2,
+        "device_types": ["router", "server", "switch"],
+    }
 
 
 def test_initial_offline_registration_does_not_create_alert(service_and_repository):

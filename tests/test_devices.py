@@ -50,8 +50,73 @@ def test_device_lifecycle():
     assert updated.json()["status"] == "offline"
 
     device_service.repository.delete_device(device["device_id"])
-    assert client.get("/devices/" + device["device_id"]).status_code == 404
+    missing = client.get("/devices/" + device["device_id"])
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Device not found"}
     assert client.get("/devices").json() == []
+
+
+def test_device_summary_counts_statuses_and_sorts_unique_types():
+    devices = [
+        {
+            "name": "Primary Router",
+            "device_type": "router",
+            "ip_address": "192.168.1.1",
+        },
+        {
+            "name": "Backup Router",
+            "device_type": "router",
+            "ip_address": "192.168.1.2",
+            "status": "offline",
+        },
+        {
+            "name": "Application Server",
+            "device_type": "server",
+            "ip_address": "192.168.1.3",
+        },
+    ]
+    for device in devices:
+        assert client.post("/devices", json=device).status_code == 201
+
+    response = client.get("/devices/summary")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "total_devices": 3,
+        "online_count": 2,
+        "offline_count": 1,
+        "device_types": ["router", "server"],
+    }
+
+
+def test_device_probe_is_simulated_and_does_not_change_device_or_alerts():
+    created = client.post(
+        "/devices",
+        json={
+            "name": "Edge Router",
+            "device_type": "router",
+            "ip_address": "192.168.1.1",
+        },
+    )
+    device_id = created.json()["device_id"]
+
+    response = client.get("/devices/" + device_id + "/probe")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "device_id": device_id,
+        "reachable": True,
+        "simulated": True,
+    }
+    assert client.get("/devices/" + device_id).json()["status"] == "online"
+    assert client.get("/alerts").json() == []
+
+
+def test_device_probe_uses_not_found_domain_error():
+    response = client.get("/devices/missing-device/probe")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Device not found"}
 
 
 def test_create_rejects_invalid_status():
@@ -150,6 +215,17 @@ def test_routes_map_duplicate_registration_to_conflict(monkeypatch):
     assert client.post("/devices", json=payload).status_code == 201
     duplicate = client.post("/devices", json=payload)
     assert duplicate.status_code == 409
+    assert duplicate.json() == {"detail": "Device already exists"}
+
+
+def test_status_update_of_missing_device_returns_not_found_detail():
+    response = client.patch(
+        "/devices/missing-device/status",
+        json={"status": "offline"},
+    )
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "Device not found"}
 
 
 def test_health_endpoint_returns_ok():
