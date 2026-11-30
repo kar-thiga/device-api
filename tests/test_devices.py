@@ -2,11 +2,13 @@ from datetime import timezone
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
+from app.db import database
+from app.db.models import AlertRow, DeviceRow
 from app.main import app
 from app.models import AlertResponse, DeviceResponse
 from app.repositories.device_repository import InMemoryDeviceRepository
-from app.routes.devices import device_service
 from app.services.device_service import (
     DeviceAlreadyExistsError,
     DeviceNotFoundError,
@@ -15,11 +17,6 @@ from app.services.device_service import (
 from app import events
 
 client = TestClient(app)
-
-
-@pytest.fixture(autouse=True)
-def reset_repository():
-    device_service.repository = InMemoryDeviceRepository()
 
 
 def test_device_lifecycle():
@@ -49,11 +46,90 @@ def test_device_lifecycle():
     assert updated.status_code == 200
     assert updated.json()["status"] == "offline"
 
-    device_service.repository.delete_device(device["device_id"])
-    missing = client.get("/devices/" + device["device_id"])
+    missing = client.get("/devices/missing-device")
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Device not found"}
-    assert client.get("/devices").json() == []
+    assert client.get("/devices").json() == [updated.json()]
+
+
+def test_offline_transition_persists_one_alert_across_requests():
+    payload = {
+        "name": "Edge Router",
+        "device_type": "router",
+        "ip_address": "192.168.1.1",
+    }
+    offline = client.post("/devices", json={**payload, "status": "offline"})
+    assert offline.status_code == 201
+    assert client.get("/alerts").json() == []
+    assert client.patch(
+        "/devices/" + offline.json()["device_id"] + "/status",
+        json={"status": "offline"},
+    ).status_code == 200
+    assert client.get("/alerts").json() == []
+
+    created = client.post("/devices", json=payload)
+    device_id = created.json()["device_id"]
+    for _ in range(2):
+        response = client.patch(
+            "/devices/" + device_id + "/status",
+            json={"status": "offline"},
+        )
+        assert response.status_code == 200
+
+    alerts = client.get("/alerts")
+    assert alerts.status_code == 200
+    assert len(alerts.json()) == 1
+    assert alerts.json()[0]["device_id"] == device_id
+    assert client.get("/devices/" + device_id).json()["status"] == "offline"
+
+
+def test_device_request_uses_one_session(monkeypatch):
+    session_factory = database.SessionLocal
+    sessions = []
+
+    def create_session():
+        session = session_factory()
+        sessions.append(session)
+        return session
+
+    monkeypatch.setattr(database, "SessionLocal", create_session)
+
+    assert client.get("/devices").status_code == 200
+    assert len(sessions) == 1
+
+
+def test_staged_status_and_alert_roll_back_together_on_failure(monkeypatch):
+    created = client.post(
+        "/devices",
+        json={
+            "name": "Edge Router",
+            "device_type": "router",
+            "ip_address": "192.168.1.1",
+        },
+    )
+    device_id = created.json()["device_id"]
+    create_alert = events.create_offline_alert
+    staged = []
+
+    def fail_alert(repository, device_id):
+        create_alert(repository, device_id)
+        repository.session.flush()
+        device = repository.session.get(DeviceRow, device_id)
+        alerts = repository.session.scalars(select(AlertRow)).all()
+        staged.append((device.status, len(alerts)))
+        raise RuntimeError("failure after staging status and alert")
+
+    monkeypatch.setattr(events, "create_offline_alert", fail_alert)
+    response = TestClient(app, raise_server_exceptions=False).patch(
+        "/devices/" + device_id + "/status",
+        json={"status": "offline"},
+    )
+
+    assert response.status_code == 500
+    assert staged == [("offline", 1)]
+    with database.SessionLocal() as session:
+        assert session.get(DeviceRow, device_id).status == "online"
+        assert session.scalars(select(AlertRow)).all() == []
 
 
 def test_device_summary_counts_statuses_and_sorts_unique_types():
